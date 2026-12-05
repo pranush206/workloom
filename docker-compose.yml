@@ -1,0 +1,118 @@
+name: workloom
+
+services:
+  postgres:
+    # pgvector/pgvector is the official Postgres image maintained by the pgvector project, built on
+    # top of the standard postgres:16 image with the `vector` extension compiled in (needed for
+    # document chunk embeddings — see docs/adr/001-retrieval-pipeline.md).
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-workloom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workloom}
+      POSTGRES_DB: ${POSTGRES_DB:-workloom}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-workloom}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Object storage: documents default to local filesystem storage under ./apps/api/data (see
+  # app/services/storage/local.py), shared between api and worker via their bind mounts below.
+  # S3/MinIO is the documented production option and stays "Not configured" until
+  # S3_ENDPOINT_URL / S3_ACCESS_KEY / S3_SECRET_KEY are set to a store you control.
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  # One-shot: pulls the default models (small, dev-sized) into the ollama-data volume, then exits.
+  # Safe to re-run — `ollama pull` is a no-op if the model is already present.
+  ollama-pull:
+    image: ollama/ollama:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "ollama pull ${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text} &&
+       ollama pull ${OLLAMA_CHAT_MODEL:-llama3.2:3b}"
+    environment:
+      OLLAMA_HOST: ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: ./apps/api
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-workloom}:${POSTGRES_PASSWORD:-workloom}@postgres:5432/${POSTGRES_DB:-workloom}
+      REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://ollama:11434
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./apps/api:/app
+
+  worker:
+    build: ./apps/api
+    # reconcile: requeues any ingestion job an earlier worker was killed mid-run (crash/OOM/restart)
+    # so it doesn't stay stuck "processing" forever. --with-scheduler is required for RQ's Retry(...)
+    # backoff intervals to actually fire — without it, a retried job never comes back to the queue.
+    command: sh -c "python -m app.jobs.reconcile && rq worker --with-scheduler --url redis://redis:6379/0 ingestion"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-workloom}:${POSTGRES_PASSWORD:-workloom}@postgres:5432/${POSTGRES_DB:-workloom}
+      REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://ollama:11434
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./apps/api:/app
+
+  web:
+    build: ./apps/web
+    env_file: .env
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api
+    volumes:
+      - ./apps/web:/app
+      - web-node-modules:/app/node_modules
+
+volumes:
+  postgres-data:
+  ollama-data:
+  web-node-modules:
